@@ -180,6 +180,31 @@ function supabaseApi() {
     }
     return client;
   }
+  /* Link xem ảnh chấm công: gom mọi ảnh cần trong cùng một lượt vẽ thành 1 yêu cầu ký (createSignedUrls)
+     và nhớ link đã ký 50 phút. Trước đây mỗi ảnh ký riêng: mở trang Nhân viên = 30+ yêu cầu dồn cùng lúc,
+     Storage mở thêm hàng chục kết nối DB (sự cố 27/11 và 05/12). */
+  const PHOTO_TTL = 3600, PHOTO_KEEP = 50 * 60 * 1000;
+  const photoCache = new Map(); // path -> { url, until } hoặc { wait: Promise }
+  let photoQueue = null;
+  function photoBatch(path) {
+    if (!photoQueue) {
+      const queue = photoQueue = { paths: new Set(), waiters: [] };
+      queue.done = new Promise((resolve) => setTimeout(async () => {
+        photoQueue = null;
+        const paths = [...queue.paths], out = new Map();
+        try {
+          const c = await cl();
+          for (let i = 0; i < paths.length; i += 100) {
+            const { data } = await c.storage.from('checkin-photos').createSignedUrls(paths.slice(i, i + 100), PHOTO_TTL);
+            for (const x of data || []) if (x && x.path && x.signedUrl && !x.error) out.set(x.path, x.signedUrl);
+          }
+        } catch (e) { /* ảnh không tải được thì hiện ô trống như cũ */ }
+        resolve(out);
+      }, 30));
+    }
+    photoQueue.paths.add(path);
+    return photoQueue.done.then((m) => m.get(path) || null);
+  }
   async function rpc(fn, args) {
     const c = await cl(); const { data, error } = await c.rpc(fn, args || {});
     if (error) fail(error.message, error.hint || error.details);
@@ -511,9 +536,16 @@ function supabaseApi() {
       return await q(b);
     },
     async photoUrl(path) {
-      if (!path) return null; const c = await cl();
-      const { data } = await c.storage.from('checkin-photos').createSignedUrl(path, 3600);
-      return data && data.signedUrl;
+      if (!path) return null;
+      const hit = photoCache.get(path);
+      if (hit && hit.url && hit.until > Date.now()) return hit.url;
+      if (hit && hit.wait) return hit.wait;
+      const wait = photoBatch(path).then((url) => {
+        if (url) photoCache.set(path, { url, until: Date.now() + PHOTO_KEEP }); else photoCache.delete(path);
+        return url;
+      });
+      photoCache.set(path, { wait });
+      return wait;
     },
     async setShiftRate(ids, rate) {
       if (!ids.length) return 0;
